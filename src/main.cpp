@@ -1,51 +1,79 @@
 /**
- * prestige-mobile-cef — open.mp / SA-MP Plugin
+ * prestige-mobile-cef — open.mp / SA-MP Server Plugin
  *
- * Plugin ini menyesuaikan dengan Prestige SAMP Client:
- *   - CefClientManager.java (static methods dipanggil dari JNI)
- *   - CefJavaManager.java   (openBrowser, dispatchServerEvent, dll)
+ * Packet format dibaca langsung dari:
+ *   Prestige_SAMPCLIENT/cef/SAMPMobileCef.cpp
+ *   Prestige_SAMPCLIENT/cef/SAMPMobileCef.h
  *
- * Packet format match dengan yang di-handle native C++ client
- * (Prestige_SAMPCLIENT/cef/SAMPMobileCef.cpp)
+ * Semua packet header: u16 packetId | u32 rpcId
+ * Browser RPC lanjut dengan: u16 browserId
+ *
+ * RPC IDs (harus match dengan enum CefRpcId di client):
+ *   Server→Client:
+ *     RPC_InitBrowser       = 1
+ *     RPC_DestroyBrowser    = 2
+ *     RPC_ShowBrowser       = 3
+ *     RPC_HideBrowser       = 4
+ *     RPC_SetBrowserUrl     = 5
+ *     RPC_ChangeBrowserFocus= 6
+ *     RPC_ServerEvent       = 7
+ *   Client→Server:
+ *     RPC_LibraryInit       = 8  (handshake: client beritahu server bahwa mobile CEF siap)
+ *     RPC_BrowserInit       = 9  (browser selesai load, kirim balik ke server)
+ *     RPC_ClientEvent       = 10 (event dari HTML via cef.emit())
+ *
+ * Packet ID: dinamis, dikirim server ke client saat LibraryInit handshake.
+ *            Default client = 252, bisa diatur via config.
  */
 
 #include <sdk.hpp>
-#include <Server/Components/CustomModels/custommodels.hpp>
 #include <iostream>
 #include <string>
 #include <unordered_map>
 #include <vector>
 #include <cstdint>
+#include <cstring>
 
-// ─── Packet IDs ──────────────────────────────────────────────────────────────
-// Harus match dengan MOBILE_CEF_PACKET_ID di client C++
-static constexpr uint8_t PACKET_ID = 222;
-
-// ─── Packet Types (server → client) ──────────────────────────────────────────
-enum PacketType : uint8_t {
-    PACKET_CREATE_BROWSER   = 1,  // openBrowser
-    PACKET_DESTROY_BROWSER  = 2,  // destroyBrowser
-    PACKET_SHOW_BROWSER     = 3,  // showBrowser
-    PACKET_HIDE_BROWSER     = 4,  // hideBrowser
-    PACKET_SET_URL          = 5,  // loadUrl
-    PACKET_EMIT_EVENT       = 6,  // dispatchServerEvent
-    PACKET_SET_FOCUS        = 7,  // setBrowserFocus
+// ─── RPC IDs (harus identik dengan CefRpcId di SAMPMobileCef.h) ──────────────
+enum CefRpcId : uint32_t {
+    RPC_InitBrowser        = 1,
+    RPC_DestroyBrowser     = 2,
+    RPC_ShowBrowser        = 3,
+    RPC_HideBrowser        = 4,
+    RPC_SetBrowserUrl      = 5,
+    RPC_ChangeBrowserFocus = 6,
+    RPC_ServerEvent        = 7,
+    RPC_LibraryInit        = 8,
+    RPC_BrowserInit        = 9,
+    RPC_ClientEvent        = 10,
 };
 
-// ─── Packet Types (client → server) ──────────────────────────────────────────
-enum ClientPacketType : uint8_t {
-    CPACKET_BROWSER_INIT    = 1,  // nativeOnBrowserInit
-    CPACKET_CLIENT_EVENT    = 2,  // nativeSendClientEvent
-    CPACKET_CONNECT         = 3,  // player connect dengan mobile client
-};
+static constexpr uint16_t BROWSER_ALL = 0xFFFF;
+
+// ─── Helper: write little-endian ─────────────────────────────────────────────
+static void writeU8 (std::vector<uint8_t>& buf, uint8_t  v) { buf.push_back(v); }
+static void writeU16(std::vector<uint8_t>& buf, uint16_t v) { buf.push_back(v & 0xFF); buf.push_back((v >> 8) & 0xFF); }
+static void writeU32(std::vector<uint8_t>& buf, uint32_t v) { for (int i = 0; i < 4; i++) buf.push_back((v >> (8*i)) & 0xFF); }
+static void writeStr(std::vector<uint8_t>& buf, const std::string& s) {
+    writeU16(buf, static_cast<uint16_t>(s.size()));
+    buf.insert(buf.end(), s.begin(), s.end());
+}
+
+// ─── Helper: build packet header ─────────────────────────────────────────────
+static std::vector<uint8_t> makePacket(uint16_t packetId, CefRpcId rpcId) {
+    std::vector<uint8_t> buf;
+    writeU16(buf, packetId);
+    writeU32(buf, static_cast<uint32_t>(rpcId));
+    return buf;
+}
 
 // ─── Player state ─────────────────────────────────────────────────────────────
 struct PlayerState {
-    bool isMobile = false;
-    std::unordered_map<int, bool> browsers; // browserid -> isOpen
+    bool     isMobile  = false;
+    uint16_t packetId  = 252; // default sama dengan client, server bisa override
 };
 
-// ─── Plugin class ─────────────────────────────────────────────────────────────
+// ─── Plugin ───────────────────────────────────────────────────────────────────
 class PrestigeMobileCefPlugin final
     : public IPlugin
     , public PlayerConnectEventHandler
@@ -53,6 +81,9 @@ class PrestigeMobileCefPlugin final
     , public PlayerPacketEventHandler
 {
 public:
+    // ── Config ────────────────────────────────────────────────────────────────
+    uint16_t defaultPacketId_ = 252; // sama dengan g_nPacketId default di client
+
     // ── IPlugin ──────────────────────────────────────────────────────────────
 
     StringView componentName() const override { return "prestige-mobile-cef"; }
@@ -63,131 +94,121 @@ public:
         core_->getPlayers().getPlayerConnectDispatcher().addEventHandler(this);
         core_->getPlayers().getPlayerDisconnectDispatcher().addEventHandler(this);
         core_->printLn("[prestige-mobile-cef] Plugin loaded v1.0.0");
-        core_->printLn("[prestige-mobile-cef] Packet ID: %d", PACKET_ID);
+        core_->printLn("[prestige-mobile-cef] Default Packet ID: %d", defaultPacketId_);
     }
 
     void onInit(IComponentList* components) override {}
-
-    void onReady() override {
-        // Register AMX natives saat semua komponen siap
-    }
-
+    void onReady() override {}
     void onFree(IPlugin* component) override {}
-
     void free() override { delete this; }
-
     void reset() override {}
 
     // ── Player events ─────────────────────────────────────────────────────────
 
     void onPlayerConnect(IPlayer& player) override {
-        int id = player.getID();
-        players_[id] = PlayerState{};
+        players_[player.getID()] = PlayerState{};
     }
 
     void onPlayerDisconnect(IPlayer& player, PeerDisconnectReason reason) override {
         int id = player.getID();
-        bool isMobile = false;
-        if (players_.count(id)) {
-            isMobile = players_[id].isMobile;
-            players_.erase(id);
-        }
+        bool wasMobile = players_.count(id) && players_[id].isMobile;
+        players_.erase(id);
 
-        if (isMobile) {
-            // Trigger OnMobileCefDisconnect di Pawn
-            for (auto& [scriptId, amx] : amxList_) {
+        if (wasMobile) {
+            triggerCallback("OnMobileCefDisconnect", [&](AMX* amx) {
                 int idx;
                 if (amx_FindPublic(amx, "OnMobileCefDisconnect", &idx) == AMX_ERR_NONE) {
                     amx_Push(amx, id);
                     amx_Exec(amx, nullptr, idx);
                 }
-            }
+            });
         }
     }
 
     // ── Packet handler (client → server) ──────────────────────────────────────
+    // Header: u16 packetId | u32 rpcId | ...
 
     bool onPlayerPacket(IPlayer& player, NetworkBitStream& bs) override {
-        uint8_t packetId;
-        if (!bs.readUINT8(packetId) || packetId != PACKET_ID) return false;
-
-        uint8_t type;
-        if (!bs.readUINT8(type)) return false;
-
         int playerId = player.getID();
 
-        switch (static_cast<ClientPacketType>(type)) {
-            case CPACKET_CONNECT: {
-                // Player connect dengan mobile client
-                players_[playerId].isMobile = true;
-                core_->printLn("[prestige-mobile-cef] Player %d connected with mobile client", playerId);
+        // Baca packetId
+        uint16_t packetId;
+        if (!bs.readUINT16(packetId)) return false;
 
-                // Trigger OnMobileCefConnect
-                for (auto& [scriptId, amx] : amxList_) {
+        // Cocokkan dengan packetId player (atau default jika belum init)
+        uint16_t expectedId = players_.count(playerId) ? players_[playerId].packetId : defaultPacketId_;
+        if (packetId != expectedId) return false;
+
+        // Baca rpcId
+        uint32_t rpcId;
+        if (!bs.readUINT32(rpcId)) return false;
+
+        switch (rpcId) {
+            // ── RPC_LibraryInit (8): client beritahu server bahwa mobile CEF siap
+            // Format: u16 packetId | u32 rpcId (tidak ada payload tambahan)
+            case RPC_LibraryInit: {
+                players_[playerId].isMobile  = true;
+                players_[playerId].packetId  = packetId;
+                core_->printLn("[prestige-mobile-cef] Player %d: mobile CEF ready (packetId=%d)", playerId, packetId);
+
+                triggerCallback("OnMobileCefConnect", [&](AMX* amx) {
                     int idx;
                     if (amx_FindPublic(amx, "OnMobileCefConnect", &idx) == AMX_ERR_NONE) {
                         amx_Push(amx, playerId);
                         amx_Exec(amx, nullptr, idx);
                     }
-                }
+                });
                 return true;
             }
 
-            case CPACKET_BROWSER_INIT: {
-                // nativeOnBrowserInit(browserId, isSuccess, errorCode)
-                int32_t browserId;
-                uint8_t isSuccess;
-                int32_t errorCode;
-                if (!bs.readINT32(browserId)) return true;
-                if (!bs.readUINT8(isSuccess)) return true;
-                if (!bs.readINT32(errorCode)) return true;
+            // ── RPC_BrowserInit (9): browser selesai load
+            // Format: u16 packetId | u32 rpcId | u16 browserId | u8 success | i16 errorCode
+            case RPC_BrowserInit: {
+                uint16_t browserId; uint8_t success; int16_t errorCode;
+                if (!bs.readUINT16(browserId) || !bs.readUINT8(success)) return true;
+                // errorCode: 2 bytes signed
+                uint16_t errRaw; bs.readUINT16(errRaw);
+                errorCode = static_cast<int16_t>(errRaw);
 
-                // Trigger OnMobileCefBrowserInit
-                for (auto& [scriptId, amx] : amxList_) {
+                triggerCallback("OnMobileCefBrowserInit", [&](AMX* amx) {
                     int idx;
                     if (amx_FindPublic(amx, "OnMobileCefBrowserInit", &idx) == AMX_ERR_NONE) {
-                        amx_Push(amx, errorCode);
-                        amx_Push(amx, isSuccess ? 1 : 0);
-                        amx_Push(amx, browserId);
+                        amx_Push(amx, static_cast<cell>(errorCode));
+                        amx_Push(amx, success ? 1 : 0);
+                        amx_Push(amx, static_cast<cell>(browserId));
                         amx_Push(amx, playerId);
                         amx_Exec(amx, nullptr, idx);
                     }
-                }
+                });
                 return true;
             }
 
-            case CPACKET_CLIENT_EVENT: {
-                // nativeSendClientEvent(browserId, eventName, eventDataJson)
-                int32_t browserId;
-                if (!bs.readINT32(browserId)) return true;
+            // ── RPC_ClientEvent (10): event dari HTML via cef.emit()
+            // Format: u16 packetId | u32 rpcId | u16 browserId | u16 nameLen | name | u16 dataLen | data
+            case RPC_ClientEvent: {
+                uint16_t browserId, nameLen, dataLen;
+                if (!bs.readUINT16(browserId) || !bs.readUINT16(nameLen)) return true;
 
-                // Read event name
-                uint16_t nameLen;
-                if (!bs.readUINT16(nameLen) || nameLen > 256) return true;
                 std::string eventName(nameLen, '\0');
                 if (!bs.readBytes(reinterpret_cast<uint8_t*>(eventName.data()), nameLen)) return true;
 
-                // Read event data
-                uint16_t dataLen;
-                if (!bs.readUINT16(dataLen) || dataLen > 4096) return true;
+                if (!bs.readUINT16(dataLen)) return true;
                 std::string eventData(dataLen, '\0');
                 if (!bs.readBytes(reinterpret_cast<uint8_t*>(eventData.data()), dataLen)) return true;
 
-                // Trigger OnMobileCefEvent
-                for (auto& [scriptId, amx] : amxList_) {
+                triggerCallback("OnMobileCefEvent", [&](AMX* amx) {
                     int idx;
                     if (amx_FindPublic(amx, "OnMobileCefEvent", &idx) == AMX_ERR_NONE) {
-                        // Push strings (Pawn: last param pushed first)
                         cell dataAddr, nameAddr;
                         amx_PushString(amx, &dataAddr, nullptr, eventData.c_str(), 0, 0);
                         amx_PushString(amx, &nameAddr, nullptr, eventName.c_str(), 0, 0);
-                        amx_Push(amx, browserId);
+                        amx_Push(amx, static_cast<cell>(browserId));
                         amx_Push(amx, playerId);
                         amx_Exec(amx, nullptr, idx);
                         amx_Release(amx, nameAddr);
                         amx_Release(amx, dataAddr);
                     }
-                }
+                });
                 return true;
             }
         }
@@ -196,88 +217,73 @@ public:
 
     // ── Send helpers (server → client) ────────────────────────────────────────
 
-    void sendCreateBrowser(int playerId, int browserId, const std::string& url, bool focused) {
-        if (!players_.count(playerId) || !players_[playerId].isMobile) return;
-        IPlayer* player = core_->getPlayers().get(playerId);
-        if (!player) return;
+    // RPC_InitBrowser (1): u16 packetId | u32 rpcId | u16 browserId | u8 focused | u16 urlLen | url
+    void sendInitBrowser(int playerId, int browserId, const std::string& url, bool focused) {
+        if (!isMobile(playerId)) return;
+        IPlayer* p = core_->getPlayers().get(playerId);
+        if (!p) return;
 
-        NetworkBitStream bs;
-        bs.writeUINT8(PACKET_ID);
-        bs.writeUINT8(PACKET_CREATE_BROWSER);
-        bs.writeINT32(browserId);
-        bs.writeUINT8(focused ? 1 : 0);
-        bs.writeUINT16(static_cast<uint16_t>(url.size()));
-        bs.writeBytes(reinterpret_cast<const uint8_t*>(url.data()), url.size());
-        player->sendPacket(bs, 7, false);
-        players_[playerId].browsers[browserId] = true;
+        uint16_t pid = players_[playerId].packetId;
+        auto buf = makePacket(pid, RPC_InitBrowser);
+        writeU16(buf, static_cast<uint16_t>(browserId));
+        writeU8 (buf, focused ? 1 : 0);
+        writeStr(buf, url);
+        p->sendPacket(toBS(buf), 7, false);
     }
 
+    // RPC_DestroyBrowser (2): u16 packetId | u32 rpcId | u16 browserId
     void sendDestroyBrowser(int playerId, int browserId) {
-        IPlayer* player = core_->getPlayers().get(playerId);
-        if (!player) return;
-        NetworkBitStream bs;
-        bs.writeUINT8(PACKET_ID);
-        bs.writeUINT8(PACKET_DESTROY_BROWSER);
-        bs.writeINT32(browserId);
-        player->sendPacket(bs, 7, false);
-        if (players_.count(playerId)) players_[playerId].browsers.erase(browserId);
+        sendSimple(playerId, RPC_DestroyBrowser, browserId);
     }
 
+    // RPC_ShowBrowser (3)
     void sendShowBrowser(int playerId, int browserId) {
-        IPlayer* player = core_->getPlayers().get(playerId);
-        if (!player) return;
-        NetworkBitStream bs;
-        bs.writeUINT8(PACKET_ID);
-        bs.writeUINT8(PACKET_SHOW_BROWSER);
-        bs.writeINT32(browserId);
-        player->sendPacket(bs, 7, false);
+        sendSimple(playerId, RPC_ShowBrowser, browserId);
     }
 
+    // RPC_HideBrowser (4)
     void sendHideBrowser(int playerId, int browserId) {
-        IPlayer* player = core_->getPlayers().get(playerId);
-        if (!player) return;
-        NetworkBitStream bs;
-        bs.writeUINT8(PACKET_ID);
-        bs.writeUINT8(PACKET_HIDE_BROWSER);
-        bs.writeINT32(browserId);
-        player->sendPacket(bs, 7, false);
+        sendSimple(playerId, RPC_HideBrowser, browserId);
     }
 
+    // RPC_SetBrowserUrl (5): u16 packetId | u32 rpcId | u16 browserId | u16 urlLen | url
     void sendSetUrl(int playerId, int browserId, const std::string& url) {
-        IPlayer* player = core_->getPlayers().get(playerId);
-        if (!player) return;
-        NetworkBitStream bs;
-        bs.writeUINT8(PACKET_ID);
-        bs.writeUINT8(PACKET_SET_URL);
-        bs.writeINT32(browserId);
-        bs.writeUINT16(static_cast<uint16_t>(url.size()));
-        bs.writeBytes(reinterpret_cast<const uint8_t*>(url.data()), url.size());
-        player->sendPacket(bs, 7, false);
+        if (!isMobile(playerId)) return;
+        IPlayer* p = core_->getPlayers().get(playerId);
+        if (!p) return;
+
+        uint16_t pid = players_[playerId].packetId;
+        auto buf = makePacket(pid, RPC_SetBrowserUrl);
+        writeU16(buf, static_cast<uint16_t>(browserId));
+        writeStr(buf, url);
+        p->sendPacket(toBS(buf), 7, false);
     }
 
-    void sendEmitEvent(int playerId, int browserId, const std::string& eventName, const std::string& eventData) {
-        IPlayer* player = core_->getPlayers().get(playerId);
-        if (!player) return;
-        NetworkBitStream bs;
-        bs.writeUINT8(PACKET_ID);
-        bs.writeUINT8(PACKET_EMIT_EVENT);
-        bs.writeINT32(browserId);
-        bs.writeUINT16(static_cast<uint16_t>(eventName.size()));
-        bs.writeBytes(reinterpret_cast<const uint8_t*>(eventName.data()), eventName.size());
-        bs.writeUINT16(static_cast<uint16_t>(eventData.size()));
-        bs.writeBytes(reinterpret_cast<const uint8_t*>(eventData.data()), eventData.size());
-        player->sendPacket(bs, 7, false);
-    }
-
+    // RPC_ChangeBrowserFocus (6): u16 packetId | u32 rpcId | u16 browserId | u8 focused
     void sendSetFocus(int playerId, int browserId, bool focused) {
-        IPlayer* player = core_->getPlayers().get(playerId);
-        if (!player) return;
-        NetworkBitStream bs;
-        bs.writeUINT8(PACKET_ID);
-        bs.writeUINT8(PACKET_SET_FOCUS);
-        bs.writeINT32(browserId);
-        bs.writeUINT8(focused ? 1 : 0);
-        player->sendPacket(bs, 7, false);
+        if (!isMobile(playerId)) return;
+        IPlayer* p = core_->getPlayers().get(playerId);
+        if (!p) return;
+
+        uint16_t pid = players_[playerId].packetId;
+        auto buf = makePacket(pid, RPC_ChangeBrowserFocus);
+        writeU16(buf, static_cast<uint16_t>(browserId));
+        writeU8 (buf, focused ? 1 : 0);
+        p->sendPacket(toBS(buf), 7, false);
+    }
+
+    // RPC_ServerEvent (7): u16 packetId | u32 rpcId | u16 browserId | u16 nameLen | name | u16 dataLen | data
+    void sendServerEvent(int playerId, int browserId, const std::string& eventName, const std::string& eventData) {
+        if (!isMobile(playerId)) return;
+        IPlayer* p = core_->getPlayers().get(playerId);
+        if (!p) return;
+
+        uint16_t pid = players_[playerId].packetId;
+        auto buf = makePacket(pid, RPC_ServerEvent);
+        writeU16(buf, static_cast<uint16_t>(browserId));
+        writeStr(buf, eventName);
+        writeStr(buf, eventData);
+        p->sendPacket(toBS(buf), 7, false);
     }
 
     bool isMobile(int playerId) {
@@ -286,7 +292,7 @@ public:
 
     void resetPlayer(int playerId) {
         if (players_.count(playerId)) {
-            players_[playerId].browsers.clear();
+            players_[playerId].isMobile = false;
         }
     }
 
@@ -303,17 +309,42 @@ private:
     std::unordered_map<int, PlayerState> players_;
     std::unordered_map<uintptr_t, AMX*> amxList_;
     static inline PrestigeMobileCefPlugin* instance_ = nullptr;
+
+    // Kirim packet dengan hanya browserId (tanpa payload tambahan)
+    void sendSimple(int playerId, CefRpcId rpcId, int browserId) {
+        if (!isMobile(playerId)) return;
+        IPlayer* p = core_->getPlayers().get(playerId);
+        if (!p) return;
+
+        uint16_t pid = players_[playerId].packetId;
+        auto buf = makePacket(pid, rpcId);
+        writeU16(buf, static_cast<uint16_t>(browserId));
+        p->sendPacket(toBS(buf), 7, false);
+    }
+
+    // Convert vector ke NetworkBitStream
+    NetworkBitStream toBS(const std::vector<uint8_t>& data) {
+        NetworkBitStream bs;
+        for (auto b : data) bs.writeUINT8(b);
+        return bs;
+    }
+
+    // Trigger callback ke semua AMX yang terdaftar
+    template<typename Fn>
+    void triggerCallback(const char* name, Fn&& fn) {
+        for (auto& [id, amx] : amxList_) fn(amx);
+    }
 };
 
-// ─── AMX Native implementations ───────────────────────────────────────────────
+// ─── AMX Natives ──────────────────────────────────────────────────────────────
 
 static cell AMX_NATIVE_CALL n_MobileCef_CreateBrowser(AMX* amx, cell* params) {
-    // params: playerid, browserid, url[], focused
-    int playerid = static_cast<int>(params[1]);
+    // MobileCef_CreateBrowser(playerid, browserid, url[], bool:focused)
+    int playerid  = static_cast<int>(params[1]);
     int browserid = static_cast<int>(params[2]);
     char* url; amx_StrParam(amx, params[3], url);
-    bool focused = params[4] != 0;
-    if (url) PrestigeMobileCefPlugin::Get()->sendCreateBrowser(playerid, browserid, url, focused);
+    bool focused  = params[4] != 0;
+    if (url) PrestigeMobileCefPlugin::Get()->sendInitBrowser(playerid, browserid, url, focused);
     return 1;
 }
 
@@ -347,14 +378,14 @@ static cell AMX_NATIVE_CALL n_MobileCef_EmitEvent(AMX* amx, cell* params) {
     char* eventName; amx_StrParam(amx, params[3], eventName);
     char* eventData; amx_StrParam(amx, params[4], eventData);
     if (eventName && eventData)
-        PrestigeMobileCefPlugin::Get()->sendEmitEvent(params[1], params[2], eventName, eventData);
+        PrestigeMobileCefPlugin::Get()->sendServerEvent(params[1], params[2], eventName, eventData);
     return 1;
 }
 
 static cell AMX_NATIVE_CALL n_MobileCef_EmitSimple(AMX* amx, cell* params) {
     char* eventName; amx_StrParam(amx, params[3], eventName);
     if (eventName)
-        PrestigeMobileCefPlugin::Get()->sendEmitEvent(params[1], params[2], eventName, "{}");
+        PrestigeMobileCefPlugin::Get()->sendServerEvent(params[1], params[2], eventName, "{}");
     return 1;
 }
 

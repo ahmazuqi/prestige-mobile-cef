@@ -1,23 +1,23 @@
 # prestige-mobile-cef
 
-open.mp / SA-MP plugin untuk kontrol WebView di **Prestige SAMP Client**.
+open.mp **component** untuk kontrol WebView (CEF) di **Prestige SAMP Client**.
 
-Plugin ini **menyesuaikan dengan client** — format packet, callback, dan native function disesuaikan dengan implementasi di `CefClientManager.java` dan `CefJavaManager.java` pada Prestige SAMP Client.
+Packet format match 1:1 dengan `Prestige_SAMPCLIENT/cef/SAMPMobileCef.cpp`.
 
 ---
 
 ## Instalasi
 
-1. Copy `prestige-mobile-cef.so` (Linux) atau `prestige-mobile-cef.dll` (Windows) ke folder `plugins/`
+1. Copy `prestige-mobile-cef.so` (Linux) atau `prestige-mobile-cef.dll` (Windows) ke folder `components/`
 2. Copy `samp-mobile-cef.inc` ke folder `pawno/include/`
 3. Tambahkan ke `config.json`:
 ```json
 {
-  "pawn": {
-    "legacy_plugins": ["prestige-mobile-cef"]
-  }
+  "components": ["samp-mobile-cef", "prestige-mobile-cef"]
 }
 ```
+
+> **Bukan** `legacy_plugins` — ini open.mp component.
 
 ---
 
@@ -26,26 +26,22 @@ Plugin ini **menyesuaikan dengan client** — format packet, callback, dan nativ
 ```pawn
 #include <samp-mobile-cef>
 
-public OnPlayerSpawn(playerid) {
-    if (MobileCef_IsMobile(playerid)) {
-        // Buka halaman web
-        MobileCef_CreateBrowser(playerid, 0, "https://example.com/hud.html", false);
-    }
+public OnMobileCefConnect(playerid) {
+    // Player mobile terdeteksi, buka HUD
+    MobileCef_CreateBrowser(playerid, 0, "file:///android_asset/html/speedo.html", false);
     return 1;
 }
 
-// Dipanggil saat browser selesai load
 public OnMobileCefBrowserInit(playerid, browserid, bool:success, errorCode) {
-    if (success) {
-        // Kirim data ke HTML
-        new data[128];
-        format(data, sizeof(data), "{\"name\":\"%s\"}", "Player");
-        MobileCef_EmitEvent(playerid, browserid, "onInit", data);
+    if (success && browserid == 0) {
+        // HUD siap, kirim data pertama
+        new data[64];
+        format(data, sizeof(data), "{\"hp\":100,\"armor\":0}");
+        MobileCef_EmitEvent(playerid, 0, "updateHUD", data);
     }
     return 1;
 }
 
-// Dipanggil saat HTML kirim event via cef.emit()
 public OnMobileCefEvent(playerid, browserid, const eventName[], const eventData[]) {
     if (!strcmp(eventName, "btnPlay")) {
         SpawnPlayer(playerid);
@@ -54,36 +50,28 @@ public OnMobileCefEvent(playerid, browserid, const eventName[], const eventData[
 }
 
 public OnMobileCefDisconnect(playerid) {
-    // Cleanup otomatis saat player disconnect
     return 1;
 }
 ```
 
 ---
 
-## HTML Side
-
-```javascript
-// Terima event dari server
-window.addEventListener("onInit", function(e) {
-    const data = JSON.parse(e.detail);
-    console.log("Player name:", data.name);
-});
-
-// Kirim event ke server
-document.getElementById("btnPlay").onclick = function() {
-    cef.emit("btnPlay", "");
-};
-```
-
----
-
 ## Packet Format
 
-| Direction | Packet ID | Description |
-|-----------|-----------|-------------|
-| Server→Client | 222 | Semua perintah browser |
-| Client→Server | 222 | Browser init, event dari HTML |
+Semua packet: `u16 packetId | u32 rpcId | u16 browserId | ...`
+
+| RPC | ID | Arah | Payload |
+|---|---|---|---|
+| InitBrowser | 1 | S→C | browserId, focused, urlLen, url |
+| DestroyBrowser | 2 | S→C | browserId |
+| ShowBrowser | 3 | S→C | browserId |
+| HideBrowser | 4 | S→C | browserId |
+| SetBrowserUrl | 5 | S→C | browserId, urlLen, url |
+| ChangeBrowserFocus | 6 | S→C | browserId, focused |
+| ServerEvent | 7 | S→C | browserId, nameLen, name, dataLen, data |
+| LibraryInit | 8 | C→S | *(handshake, no payload)* |
+| BrowserInit | 9 | C→S | browserId, success, errorCode |
+| ClientEvent | 10 | C→S | browserId, nameLen, name, dataLen, data |
 
 ---
 
@@ -93,11 +81,3 @@ document.getElementById("btnPlay").onclick = function() {
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
-
----
-
-## Kompatibilitas
-
-- **open.mp** 1.x
-- **Prestige SAMP Client** v21.0+
-- Android 7.0+ (API 24+)

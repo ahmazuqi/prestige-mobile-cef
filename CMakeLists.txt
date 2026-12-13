@@ -14,7 +14,9 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(omp-sdk)
 
-# ── Plugin target ─────────────────────────────────────────────────────────────
+# ── Component target ──────────────────────────────────────────────────────────
+# open.mp pakai "component" bukan legacy_plugins
+# Output: prestige-mobile-cef.so (Linux) / prestige-mobile-cef.dll (Windows)
 add_library(prestige-mobile-cef SHARED
     src/main.cpp
 )
@@ -32,12 +34,12 @@ target_compile_options(prestige-mobile-cef PRIVATE
     $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra>
 )
 
-# Output name
 set_target_properties(prestige-mobile-cef PROPERTIES
     OUTPUT_NAME "prestige-mobile-cef"
     PREFIX ""
 )
 
 # ── Install ───────────────────────────────────────────────────────────────────
-install(TARGETS prestige-mobile-cef DESTINATION plugins)
+# Component diletakkan di folder components/ (bukan plugins/)
+install(TARGETS prestige-mobile-cef DESTINATION components)
 install(FILES include/samp-mobile-cef.inc DESTINATION pawno/include)
